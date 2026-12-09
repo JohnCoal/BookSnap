@@ -12,8 +12,11 @@ const DEFAULT_SHEET_URL = 'https://docs.google.com/spreadsheets/d/1GvhRC5Cxfe7Ms
 
 const state = {
   books: [],
-  scanner: null,
+  detector: null,
+  mediaStream: null,
+  scanTimer: null,
   isCameraRunning: false,
+  isDetectingFrame: false,
   isLookingUp: false,
   isSyncing: false,
   toastTimer: null
@@ -38,7 +41,7 @@ document.addEventListener('DOMContentLoaded', () => {
 function bindElements() {
   const ids = [
     'headerSubtitle', 'refreshBtn', 'setupBanner', 'goToSettingsBtn',
-    'barcodePhotoInput', 'scannerIdle', 'scannerActive',
+    'barcodePhotoInput', 'scannerIdle', 'scannerActive', 'scannerVideo',
     'startScanBtn', 'scanPhotoBtn', 'stopScanBtn',
     'lookupForm', 'lookupInput', 'lookupBtn',
     'lookupStatus', 'duplicateWarning', 'alternativesBox', 'alternativesList',
@@ -220,7 +223,7 @@ async function handleSaveSettings(e) {
 }
 
 /* ============================================================================
- * API Layer (CORS-safe for iOS Safari -> Google Apps Script)
+ * Google Apps Script API Layer (CRUD for Google Sheets)
  * ==========================================================================*/
 
 async function callApi(action, extraPayload = {}) {
@@ -247,7 +250,7 @@ async function callApi(action, extraPayload = {}) {
   try {
     data = JSON.parse(text);
   } catch {
-    throw new Error('Unexpected response from Apps Script. Make sure deployment access is set to "Anyone".');
+    throw new Error('Unexpected response from Apps Script. Make sure deployment is "Execute as: Me" and "Who has access: Anyone".');
   }
 
   if (!data.ok) {
@@ -257,86 +260,165 @@ async function callApi(action, extraPayload = {}) {
 }
 
 /* ============================================================================
- * ISBN Barcode Scanning (Live Camera + Photo Fallback)
+ * ZBar WASM ISBN Barcode Scanner (Live Camera + Photo Fallback)
  * ==========================================================================*/
 
-function getBarcodeFormats() {
-  if (typeof Html5QrcodeSupportedFormats === 'undefined') return undefined;
-  return [
-    Html5QrcodeSupportedFormats.EAN_13,
-    Html5QrcodeSupportedFormats.EAN_8,
-    Html5QrcodeSupportedFormats.UPC_A,
-    Html5QrcodeSupportedFormats.CODE_128
-  ];
+async function getBarcodeDetector() {
+  if (state.detector) return state.detector;
+
+  let DetectorClass = null;
+
+  if (typeof window.BarcodeDetector !== 'undefined') {
+    try {
+      const supported = await window.BarcodeDetector.getSupportedFormats();
+      if (supported && supported.includes('ean_13')) {
+        DetectorClass = window.BarcodeDetector;
+      }
+    } catch {
+      // Fall through to WASM polyfill
+    }
+  }
+
+  if (!DetectorClass && window.barcodeDetectorPolyfill && window.barcodeDetectorPolyfill.BarcodeDetectorPolyfill) {
+    DetectorClass = window.barcodeDetectorPolyfill.BarcodeDetectorPolyfill;
+  }
+
+  if (!DetectorClass) {
+    throw new Error('Barcode scanner engine failed to load. Check internet connection and reload.');
+  }
+
+  state.detector = new DetectorClass({
+    formats: ['ean_13', 'ean_8', 'upc_a', 'code_128']
+  });
+  return state.detector;
 }
 
 async function startLiveScanner() {
-  if (typeof Html5Qrcode === 'undefined') {
-    showToast('Scanner library is still loading — try again or use Search');
+  el.lookupStatus.classList.add('hidden');
+
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    setStatus(
+      el.lookupStatus,
+      'Live camera requires HTTPS in Safari. Use "Take / Pick Photo of Barcode" or type the ISBN below.',
+      'error'
+    );
+    return;
+  }
+
+  let detector;
+  try {
+    detector = await getBarcodeDetector();
+  } catch (err) {
+    setStatus(el.lookupStatus, err.message, 'error');
     return;
   }
 
   el.scannerIdle.classList.add('hidden');
   el.scannerActive.classList.remove('hidden');
-  el.lookupStatus.classList.add('hidden');
 
   try {
-    const formatsToSupport = getBarcodeFormats();
-    state.scanner = new Html5Qrcode('barcodeReader', formatsToSupport ? { formatsToSupport } : undefined);
-
-    await state.scanner.start(
-      { facingMode: 'environment' },
-      {
-        fps: 10,
-        qrbox: (viewfinderWidth, viewfinderHeight) => ({
-          width: Math.min(280, Math.floor(viewfinderWidth * 0.85)),
-          height: Math.min(130, Math.floor(viewfinderHeight * 0.45))
-        }),
-        aspectRatio: 1.4
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: {
+        facingMode: { ideal: 'environment' },
+        width: { ideal: 1280 },
+        height: { ideal: 720 }
       },
-      onBarcodeDecoded,
-      () => {}
-    );
+      audio: false
+    });
 
+    // Enable continuous autofocus if the device camera supports it
+    try {
+      const track = stream.getVideoTracks()[0];
+      const caps = track && track.getCapabilities ? track.getCapabilities() : {};
+      if (caps.focusMode && caps.focusMode.includes('continuous')) {
+        await track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] });
+      }
+    } catch {
+      // Non-fatal on devices that ignore focusMode
+    }
+
+    state.mediaStream = stream;
+    el.scannerVideo.srcObject = stream;
+    el.scannerVideo.setAttribute('playsinline', 'true');
+    await el.scannerVideo.play();
     state.isCameraRunning = true;
+
+    const scanCanvas = document.createElement('canvas');
+    const scanCtx = scanCanvas.getContext('2d', { willReadFrequently: true });
+
+    state.scanTimer = setInterval(async () => {
+      if (!state.isCameraRunning || state.isDetectingFrame) return;
+      const vw = el.scannerVideo.videoWidth;
+      const vh = el.scannerVideo.videoHeight;
+      if (!vw || !vh) return;
+
+      state.isDetectingFrame = true;
+      try {
+        // Draw crisp full-res frame onto canvas for reliable ZBar 1D barcode decoding
+        scanCanvas.width = vw;
+        scanCanvas.height = vh;
+        scanCtx.drawImage(el.scannerVideo, 0, 0, vw, vh);
+
+        const barcodes = await detector.detect(scanCanvas);
+        if (barcodes && barcodes.length > 0) {
+          const valid = pickBestIsbnBarcode(barcodes);
+          if (valid) {
+            onBarcodeDecoded(valid);
+          }
+        }
+      } catch {
+        // Ignore single-frame detection hiccups
+      } finally {
+        state.isDetectingFrame = false;
+      }
+    }, 220);
   } catch (err) {
-    el.scannerActive.classList.add('hidden');
-    el.scannerIdle.classList.remove('hidden');
+    stopLiveScanner();
     setStatus(
       el.lookupStatus,
-      'Could not open live camera. Allow camera permission in Safari, or use "Take / Pick Photo of Barcode".',
+      'Could not open camera. Make sure Safari has camera access, or tap "Take / Pick Photo of Barcode".',
       'error'
     );
   }
 }
 
-async function stopLiveScanner() {
-  if (state.scanner && state.isCameraRunning) {
-    try {
-      await state.scanner.stop();
-      state.scanner.clear();
-    } catch {
-      // Ignore stop errors
-    }
+function stopLiveScanner() {
+  if (state.scanTimer) {
+    clearInterval(state.scanTimer);
+    state.scanTimer = null;
   }
-  state.scanner = null;
+  if (state.mediaStream) {
+    state.mediaStream.getTracks().forEach((t) => t.stop());
+    state.mediaStream = null;
+  }
+  if (el.scannerVideo) {
+    el.scannerVideo.srcObject = null;
+  }
   state.isCameraRunning = false;
+  state.isDetectingFrame = false;
   el.scannerActive.classList.add('hidden');
   el.scannerIdle.classList.remove('hidden');
 }
 
-async function onBarcodeDecoded(decodedText) {
-  const cleaned = String(decodedText || '').replace(/[^0-9Xx]/g, '').toUpperCase();
-  if (!cleaned || cleaned.length < 10) return;
+function pickBestIsbnBarcode(barcodes) {
+  const candidates = barcodes
+    .map((b) => String(b.rawValue || '').replace(/[^0-9Xx]/g, '').toUpperCase())
+    .filter((v) => v.length >= 10);
 
+  if (!candidates.length) return null;
+  // Prefer standard 13-digit ISBN (978... or 979...)
+  const isbn13 = candidates.find((c) => /^97[89]\d{10}$/.test(c));
+  return isbn13 || candidates[0];
+}
+
+function onBarcodeDecoded(isbn) {
   if (navigator.vibrate) {
     try { navigator.vibrate(60); } catch {}
   }
-
-  await stopLiveScanner();
-  el.lookupInput.value = cleaned;
-  showToast(`Scanned ISBN: ${cleaned}`);
-  lookupBook({ isbn: cleaned });
+  stopLiveScanner();
+  el.lookupInput.value = isbn;
+  showToast(`Scanned ISBN: ${isbn}`);
+  lookupBook({ isbn });
 }
 
 async function handleBarcodePhotoSelected(e) {
@@ -344,69 +426,126 @@ async function handleBarcodePhotoSelected(e) {
   e.target.value = '';
   if (!file) return;
 
-  if (typeof Html5Qrcode === 'undefined') {
-    showToast('Scanner library is still loading — please try again');
-    return;
-  }
-
   setStatus(el.lookupStatus, 'Reading barcode from photo…', 'info');
 
-  const formatsToSupport = getBarcodeFormats();
-  const fileScanner = new Html5Qrcode('photoScanReader', formatsToSupport ? { formatsToSupport } : undefined);
-
   try {
-    const decodedText = await fileScanner.scanFile(file, false);
-    fileScanner.clear();
-    const cleaned = String(decodedText || '').replace(/[^0-9Xx]/g, '').toUpperCase();
-    el.lookupInput.value = cleaned;
-    showToast(`Read ISBN: ${cleaned}`);
-    await lookupBook({ isbn: cleaned });
-  } catch {
-    try { fileScanner.clear(); } catch {}
-    setStatus(
-      el.lookupStatus,
-      'Could not detect a clear barcode in that photo. Try a closer, well-lit shot of the ISBN barcode — or type the title/ISBN below.',
-      'error'
-    );
+    const detector = await getBarcodeDetector();
+    const img = await loadImageFromFile(file);
+
+    // Try upright first, then rotated 90 degrees (for vertical back-cover barcodes)
+    let found = await detectBarcodeInImage(detector, img, false);
+    if (!found) {
+      found = await detectBarcodeInImage(detector, img, true);
+    }
+
+    if (found) {
+      onBarcodeDecoded(found);
+    } else {
+      setStatus(
+        el.lookupStatus,
+        'No clear barcode found in that photo. Take a closer, sharp photo of the 978… barcode — or type the ISBN/title below.',
+        'error'
+      );
+    }
+  } catch (err) {
+    setStatus(el.lookupStatus, err.message || 'Could not scan photo.', 'error');
   }
 }
 
+function loadImageFromFile(file) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      resolve(img);
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error('Could not load selected image.'));
+    };
+    img.src = url;
+  });
+}
+
+async function detectBarcodeInImage(detector, img, rotate90) {
+  const maxDim = 1600;
+  let w = img.naturalWidth || img.width;
+  let h = img.naturalHeight || img.height;
+  if (w > maxDim || h > maxDim) {
+    if (w >= h) {
+      h = Math.round((h * maxDim) / w);
+      w = maxDim;
+    } else {
+      w = Math.round((w * maxDim) / h);
+      h = maxDim;
+    }
+  }
+
+  const canvas = document.createElement('canvas');
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+
+  if (rotate90) {
+    canvas.width = h;
+    canvas.height = w;
+    ctx.translate(h / 2, w / 2);
+    ctx.rotate(Math.PI / 2);
+    ctx.drawImage(img, -w / 2, -h / 2, w, h);
+  } else {
+    canvas.width = w;
+    canvas.height = h;
+    ctx.drawImage(img, 0, 0, w, h);
+  }
+
+  const barcodes = await detector.detect(canvas);
+  return barcodes && barcodes.length ? pickBestIsbnBarcode(barcodes) : null;
+}
+
 /* ============================================================================
- * Free Book Lookup (Google Books + Open Library)
+ * Direct Browser Book Lookup: Google Books + Open Library (Zero Shared-IP 429!)
  * ==========================================================================*/
 
 async function lookupBook({ isbn = '', query = '' }) {
   if (state.isLookingUp) return;
+
+  let cleanIsbn = String(isbn || '').replace(/[^0-9Xx]/g, '').toUpperCase();
+  const cleanQuery = String(query || '').trim();
+
+  // Auto-detect if the user typed an ISBN (with or without hyphens/spaces) in the search box
+  if (!cleanIsbn && cleanQuery) {
+    const digitsOnly = cleanQuery.replace(/[^0-9Xx]/g, '').toUpperCase();
+    if (/^(97[89]\d{10}|\d{9}[\dX])$/.test(digitsOnly)) {
+      cleanIsbn = digitsOnly;
+    }
+  }
+
+  if (!cleanIsbn && !cleanQuery) {
+    showToast('Scan a barcode or enter a title, author, or ISBN');
+    return;
+  }
+
   state.isLookingUp = true;
   el.lookupBtn.disabled = true;
   el.lookupBtn.textContent = '…';
   el.alternativesBox.classList.add('hidden');
   el.duplicateWarning.classList.add('hidden');
-  setStatus(el.lookupStatus, isbn ? `Looking up ISBN ${isbn}…` : `Searching for "${query}"…`, 'info');
+  setStatus(
+    el.lookupStatus,
+    cleanIsbn ? `Looking up ISBN ${cleanIsbn}…` : `Searching for "${cleanQuery}"…`,
+    'info'
+  );
 
   try {
-    let res;
-    if (isConfigured()) {
-      // Use Apps Script backend (combines Google Books + Open Library)
-      res = await callApi('lookup', { isbn, query });
-    } else {
-      // Allow testing lookup directly via public Google Books API even before Sheet setup
-      res = await directGoogleBooksLookup(isbn, query);
-    }
+    const res = cleanIsbn
+      ? await lookupByIsbnDirect(cleanIsbn)
+      : await lookupByQueryDirect(cleanQuery);
 
-    const book = res.book || {};
-    fillSnapForm(book);
-
-    setStatus(
-      el.lookupStatus,
-      res.sourceNote || (res.found ? 'Book found! Review details and add your note.' : 'No match found — you can fill details manually.'),
-      res.found ? 'success' : 'error'
-    );
-
-    renderAlternatives(res.alternatives || []);
+    fillSnapForm(res.book);
+    setStatus(el.lookupStatus, res.sourceNote, res.found ? 'success' : 'error');
+    renderAlternatives(res.alternatives);
     checkDuplicateInForm();
 
-    if (book.title) {
+    if (res.found && res.book.title) {
       setTimeout(() => el.whyInput.focus(), 180);
     }
   } catch (err) {
@@ -418,48 +557,185 @@ async function lookupBook({ isbn = '', query = '' }) {
   }
 }
 
-async function directGoogleBooksLookup(isbn, query) {
-  const cleanIsbn = String(isbn || '').replace(/[^0-9Xx]/g, '').toUpperCase();
-  const q = cleanIsbn ? `isbn:${cleanIsbn}` : query;
-  const url = `https://www.googleapis.com/books/v1/volumes?q=${encodeURIComponent(q)}&maxResults=5&printType=books`;
-  const resp = await fetch(url);
-  if (!resp.ok) throw new Error('Book lookup service unavailable right now.');
-  const json = await resp.json();
-  const items = (json.items || []).map((it) => {
-    const v = it.volumeInfo || {};
-    let title = (v.title || '').trim();
-    if (v.subtitle && !title.includes(v.subtitle)) {
-      title += (/[\u4e00-\u9fff]/.test(title) ? '：' : ': ') + v.subtitle.trim();
-    }
-    const ids = v.industryIdentifiers || [];
-    const isbn13 = ids.find((i) => i.type === 'ISBN_13');
-    const isbn10 = ids.find((i) => i.type === 'ISBN_10');
-    const yearMatch = String(v.publishedDate || '').match(/\b(1\d{3}|20\d{2})\b/);
-    return {
-      title,
-      author: Array.isArray(v.authors) ? v.authors.join(', ') : '',
-      publisher: (v.publisher || '').trim(),
-      year: yearMatch ? yearMatch[1] : '',
-      isbn: (isbn13 && isbn13.identifier) || (isbn10 && isbn10.identifier) || cleanIsbn
-    };
-  }).filter((b) => b.title);
+async function lookupByIsbnDirect(isbn) {
+  // Query Google Books (strict + broad for HK/TW Chinese books) and Open Library in parallel
+  const [gbStrict, gbBroad, olBook, olSearch] = await Promise.all([
+    fetchGoogleBooksClient(`isbn:${isbn}`, 5),
+    fetchGoogleBooksClient(isbn, 5),
+    fetchOpenLibraryIsbnClient(isbn),
+    fetchOpenLibrarySearchClient(`isbn=${encodeURIComponent(isbn)}`)
+  ]);
 
-  if (items.length === 0) {
+  const combined = [...gbStrict.books, ...gbBroad.books];
+  let sourceNames = [];
+  if (combined.length > 0) sourceNames.push('Google Books');
+
+  if (olBook) {
+    if (combined.length === 0) {
+      combined.push(olBook);
+      sourceNames.push('Open Library');
+    } else {
+      // Enrich missing fields in the top match
+      const top = combined[0];
+      if (!top.author && olBook.author) top.author = olBook.author;
+      if (!top.publisher && olBook.publisher) top.publisher = olBook.publisher;
+      if (!top.year && olBook.year) top.year = olBook.year;
+    }
+  }
+
+  if (olSearch.length > 0) {
+    combined.push(...olSearch);
+    if (!sourceNames.includes('Open Library')) sourceNames.push('Open Library');
+  }
+
+  combined.forEach((b) => {
+    if (!b.isbn) b.isbn = isbn;
+  });
+
+  const unique = deduplicateBooks(combined);
+
+  if (unique.length === 0) {
+    const rateNote = gbStrict.rateLimited
+      ? ' (Google Books temporarily rate-limited)'
+      : '';
     return {
-      ok: true,
       found: false,
-      book: { title: cleanIsbn ? '' : query, author: '', publisher: '', year: '', isbn: cleanIsbn },
+      book: { title: '', author: '', publisher: '', year: '', isbn },
       alternatives: [],
-      sourceNote: 'No results found on Google Books. You can enter the details manually.'
+      sourceNote: `ISBN ${isbn} read, but not found in free book databases${rateNote}. Try searching by book title or enter details below.`
     };
   }
+
   return {
-    ok: true,
     found: true,
-    book: items[0],
-    alternatives: items,
-    sourceNote: `Found ${items.length} match${items.length > 1 ? 'es' : ''} on Google Books`
+    book: unique[0],
+    alternatives: unique.slice(0, 5),
+    sourceNote: `Found via ${sourceNames.join(' + ')} (ISBN ${isbn})`
   };
+}
+
+async function lookupByQueryDirect(query) {
+  const [gbRes, olRes] = await Promise.all([
+    fetchGoogleBooksClient(query, 6),
+    fetchOpenLibrarySearchClient(`q=${encodeURIComponent(query)}`)
+  ]);
+
+  const combined = [...gbRes.books, ...olRes];
+  const unique = deduplicateBooks(combined);
+
+  if (unique.length === 0) {
+    return {
+      found: false,
+      book: { title: query, author: '', publisher: '', year: '', isbn: '' },
+      alternatives: [],
+      sourceNote: `No results found for "${query}". You can enter the details manually below.`
+    };
+  }
+
+  return {
+    found: true,
+    book: unique[0],
+    alternatives: unique.slice(0, 5),
+    sourceNote: `Found ${unique.length} match${unique.length > 1 ? 'es' : ''} — tap another edition below if needed`
+  };
+}
+
+async function fetchGoogleBooksClient(q, maxResults) {
+  try {
+    const url = `https://www.googleapis.com/books/v1/volumes?q=${encodeURIComponent(q)}&maxResults=${maxResults || 5}&printType=books`;
+    const resp = await fetch(url);
+    if (resp.status === 429) {
+      return { books: [], rateLimited: true };
+    }
+    if (!resp.ok) return { books: [], rateLimited: false };
+
+    const json = await resp.json();
+    const books = (json.items || []).map((item) => {
+      const v = item.volumeInfo || {};
+      let title = String(v.title || '').trim();
+      if (v.subtitle && !title.includes(v.subtitle)) {
+        const sep = /[\u4e00-\u9fff]/.test(title) ? '：' : ': ';
+        title = title + sep + String(v.subtitle).trim();
+      }
+      const ids = Array.isArray(v.industryIdentifiers) ? v.industryIdentifiers : [];
+      const isbn13 = ids.find((i) => i.type === 'ISBN_13');
+      const isbn10 = ids.find((i) => i.type === 'ISBN_10');
+      const yearMatch = String(v.publishedDate || '').match(/\b(1\d{3}|20\d{2})\b/);
+      return {
+        title,
+        author: Array.isArray(v.authors) ? v.authors.join(', ') : '',
+        publisher: String(v.publisher || '').trim(),
+        year: yearMatch ? yearMatch[1] : '',
+        isbn: ((isbn13 && isbn13.identifier) || (isbn10 && isbn10.identifier) || '').replace(/[^0-9Xx]/g, '').toUpperCase()
+      };
+    }).filter((b) => b.title);
+
+    return { books, rateLimited: false };
+  } catch {
+    return { books: [], rateLimited: false };
+  }
+}
+
+async function fetchOpenLibraryIsbnClient(isbn) {
+  try {
+    const url = `https://openlibrary.org/api/books?bibkeys=ISBN:${encodeURIComponent(isbn)}&format=json&jscmd=data`;
+    const resp = await fetch(url);
+    if (!resp.ok) return null;
+    const json = await resp.json();
+    const entry = json[`ISBN:${isbn}`];
+    if (!entry || !entry.title) return null;
+
+    let title = String(entry.title).trim();
+    if (entry.subtitle) {
+      const sep = /[\u4e00-\u9fff]/.test(title) ? '：' : ': ';
+      title += sep + String(entry.subtitle).trim();
+    }
+    const yearMatch = String(entry.publish_date || '').match(/\b(1\d{3}|20\d{2})\b/);
+    return {
+      title,
+      author: Array.isArray(entry.authors) ? entry.authors.map((a) => a.name).filter(Boolean).join(', ') : '',
+      publisher: Array.isArray(entry.publishers) && entry.publishers.length ? String(entry.publishers[0].name || '').trim() : '',
+      year: yearMatch ? yearMatch[1] : '',
+      isbn
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function fetchOpenLibrarySearchClient(queryParam) {
+  try {
+    const url = `https://openlibrary.org/search.json?${queryParam}&limit=5&fields=title,author_name,publisher,first_publish_year,isbn`;
+    const resp = await fetch(url);
+    if (!resp.ok) return [];
+    const json = await resp.json();
+    return (json.docs || []).map((doc) => {
+      const isbns = Array.isArray(doc.isbn) ? doc.isbn : [];
+      const isbn13 = isbns.find((i) => /^97[89]\d{10}$/.test(String(i).replace(/[^0-9]/g, '')));
+      return {
+        title: String(doc.title || '').trim(),
+        author: Array.isArray(doc.author_name) ? doc.author_name.slice(0, 3).join(', ') : '',
+        publisher: Array.isArray(doc.publisher) && doc.publisher.length ? String(doc.publisher[0]).trim() : '',
+        year: doc.first_publish_year ? String(doc.first_publish_year) : '',
+        isbn: String(isbn13 || isbns[0] || '').replace(/[^0-9Xx]/g, '').toUpperCase()
+      };
+    }).filter((b) => b.title);
+  } catch {
+    return [];
+  }
+}
+
+function deduplicateBooks(list) {
+  const unique = [];
+  const seen = new Set();
+  for (const item of list) {
+    const key = item.isbn || `${normalizeText(item.title)}|${normalizeText(item.publisher)}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      unique.push(item);
+    }
+  }
+  return unique;
 }
 
 function fillSnapForm(book) {
@@ -540,7 +816,7 @@ function resetSnapView() {
 }
 
 /* ============================================================================
- * Book CRUD Operations
+ * Book CRUD Operations (Google Sheets via Apps Script)
  * ==========================================================================*/
 
 async function handleAddBook(e) {

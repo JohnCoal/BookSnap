@@ -93,9 +93,12 @@
           <!-- Live Camera Scanner Viewport -->
           <div id="scannerActive" class="scanner-active hidden">
             <div class="scanner-frame">
-              <div id="barcodeReader"></div>
+              <video id="scannerVideo" autoplay playsinline muted></video>
+              <div class="scanner-reticle" aria-hidden="true">
+                <div class="scanner-laser"></div>
+              </div>
             </div>
-            <p class="scanner-hint">Hold steady over the back-cover ISBN barcode (978…)</p>
+            <p class="scanner-hint">Hold 15–20 cm away so iPhone focuses sharply on the 978… barcode</p>
             <button type="button" id="stopScanBtn" class="btn btn-ghost btn-block">Stop Camera</button>
           </div>
         </div>
@@ -345,8 +348,9 @@
   <!-- Toast Notification -->
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
-  <!-- iOS Safari-compatible ISBN barcode decoder -->
-  <script src="https://cdn.jsdelivr.net/npm/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+  <!-- ZBar WebAssembly 1D/EAN-13 BarcodeDetector polyfill (works reliably on iPhone Safari) -->
+  <script src="https://cdn.jsdelivr.net/npm/@undecaf/zbar-wasm@0.9.15/dist/index.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@undecaf/barcode-detector-polyfill@0.9.24/dist/index.js"></script>
   <script src="./app.js"></script>
 </body>
 </html>
