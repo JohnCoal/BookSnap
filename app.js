@@ -10,13 +10,16 @@ const STORAGE_KEYS = {
 
 const DEFAULT_SHEET_URL = 'https://docs.google.com/spreadsheets/d/1GvhRC5Cxfe7MscKpl5l0J-fsEvzkgAHsu2h6Sjk7MTE/edit';
 
+const QUAGGA_CDNS = [
+  'https://cdn.jsdelivr.net/npm/@ericblade/quagga2@1.14.0/dist/quagga.min.js',
+  'https://unpkg.com/@ericblade/quagga2@1.14.0/dist/quagga.min.js'
+];
+
 const state = {
   books: [],
-  detector: null,
-  mediaStream: null,
-  scanTimer: null,
   isCameraRunning: false,
-  isDetectingFrame: false,
+  lastDetectedCode: '',
+  lastDetectedAt: 0,
   isLookingUp: false,
   isSyncing: false,
   toastTimer: null
@@ -41,7 +44,7 @@ document.addEventListener('DOMContentLoaded', () => {
 function bindElements() {
   const ids = [
     'headerSubtitle', 'refreshBtn', 'setupBanner', 'goToSettingsBtn',
-    'barcodePhotoInput', 'scannerIdle', 'scannerActive', 'scannerVideo',
+    'barcodePhotoInput', 'scannerIdle', 'scannerActive', 'scannerViewport',
     'startScanBtn', 'scanPhotoBtn', 'stopScanBtn',
     'lookupForm', 'lookupInput', 'lookupBtn',
     'lookupStatus', 'duplicateWarning', 'alternativesBox', 'alternativesList',
@@ -260,37 +263,42 @@ async function callApi(action, extraPayload = {}) {
 }
 
 /* ============================================================================
- * ZBar WASM ISBN Barcode Scanner (Live Camera + Photo Fallback)
+ * Quagga2 Pure-JS EAN-13 Book Barcode Scanner (Live Camera + Photo Fallback)
  * ==========================================================================*/
 
-async function getBarcodeDetector() {
-  if (state.detector) return state.detector;
+function loadExternalScript(src) {
+  return new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = src;
+    s.async = true;
+    s.onload = () => resolve();
+    s.onerror = () => reject(new Error(`Failed to load ${src}`));
+    document.head.appendChild(s);
+  });
+}
 
-  let DetectorClass = null;
+async function ensureQuaggaLoaded() {
+  if (typeof window.Quagga !== 'undefined') return window.Quagga;
 
-  if (typeof window.BarcodeDetector !== 'undefined') {
+  for (const url of QUAGGA_CDNS) {
     try {
-      const supported = await window.BarcodeDetector.getSupportedFormats();
-      if (supported && supported.includes('ean_13')) {
-        DetectorClass = window.BarcodeDetector;
-      }
+      await loadExternalScript(url);
+      if (typeof window.Quagga !== 'undefined') return window.Quagga;
     } catch {
-      // Fall through to WASM polyfill
+      // Try next CDN
     }
   }
+  throw new Error('Could not download the barcode scanner script. Check your internet connection and try again.');
+}
 
-  if (!DetectorClass && window.barcodeDetectorPolyfill && window.barcodeDetectorPolyfill.BarcodeDetectorPolyfill) {
-    DetectorClass = window.barcodeDetectorPolyfill.BarcodeDetectorPolyfill;
+function isValidEan13(code) {
+  if (!/^\d{13}$/.test(code)) return false;
+  let sum = 0;
+  for (let i = 0; i < 12; i++) {
+    sum += Number(code[i]) * (i % 2 === 0 ? 1 : 3);
   }
-
-  if (!DetectorClass) {
-    throw new Error('Barcode scanner engine failed to load. Check internet connection and reload.');
-  }
-
-  state.detector = new DetectorClass({
-    formats: ['ean_13', 'ean_8', 'upc_a', 'code_128']
-  });
-  return state.detector;
+  const check = (10 - (sum % 10)) % 10;
+  return check === Number(code[12]);
 }
 
 async function startLiveScanner() {
@@ -305,110 +313,107 @@ async function startLiveScanner() {
     return;
   }
 
-  let detector;
+  let Quagga;
   try {
-    detector = await getBarcodeDetector();
+    setStatus(el.lookupStatus, 'Starting camera scanner…', 'info');
+    Quagga = await ensureQuaggaLoaded();
+    el.lookupStatus.classList.add('hidden');
   } catch (err) {
     setStatus(el.lookupStatus, err.message, 'error');
     return;
   }
 
+  // Ensure viewport exists even if a stale DOM is somehow present
+  const target = el.scannerViewport || document.getElementById('scannerViewport') || document.getElementById('barcodeReader');
+  if (!target) {
+    setStatus(el.lookupStatus, 'Please refresh the page to finish updating BookSnap.', 'error');
+    return;
+  }
+
+  target.innerHTML = '';
   el.scannerIdle.classList.add('hidden');
   el.scannerActive.classList.remove('hidden');
+  state.lastDetectedCode = '';
+  state.lastDetectedAt = 0;
 
-  try {
-    const stream = await navigator.mediaDevices.getUserMedia({
-      video: {
-        facingMode: { ideal: 'environment' },
-        width: { ideal: 1280 },
-        height: { ideal: 720 }
-      },
-      audio: false
-    });
-
-    // Enable continuous autofocus if the device camera supports it
-    try {
-      const track = stream.getVideoTracks()[0];
-      const caps = track && track.getCapabilities ? track.getCapabilities() : {};
-      if (caps.focusMode && caps.focusMode.includes('continuous')) {
-        await track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] });
-      }
-    } catch {
-      // Non-fatal on devices that ignore focusMode
-    }
-
-    state.mediaStream = stream;
-    el.scannerVideo.srcObject = stream;
-    el.scannerVideo.setAttribute('playsinline', 'true');
-    await el.scannerVideo.play();
-    state.isCameraRunning = true;
-
-    const scanCanvas = document.createElement('canvas');
-    const scanCtx = scanCanvas.getContext('2d', { willReadFrequently: true });
-
-    state.scanTimer = setInterval(async () => {
-      if (!state.isCameraRunning || state.isDetectingFrame) return;
-      const vw = el.scannerVideo.videoWidth;
-      const vh = el.scannerVideo.videoHeight;
-      if (!vw || !vh) return;
-
-      state.isDetectingFrame = true;
-      try {
-        // Draw crisp full-res frame onto canvas for reliable ZBar 1D barcode decoding
-        scanCanvas.width = vw;
-        scanCanvas.height = vh;
-        scanCtx.drawImage(el.scannerVideo, 0, 0, vw, vh);
-
-        const barcodes = await detector.detect(scanCanvas);
-        if (barcodes && barcodes.length > 0) {
-          const valid = pickBestIsbnBarcode(barcodes);
-          if (valid) {
-            onBarcodeDecoded(valid);
-          }
+  Quagga.init(
+    {
+      inputStream: {
+        name: 'Live',
+        type: 'LiveStream',
+        target,
+        constraints: {
+          facingMode: 'environment',
+          width: { ideal: 1280 },
+          height: { ideal: 720 }
         }
-      } catch {
-        // Ignore single-frame detection hiccups
-      } finally {
-        state.isDetectingFrame = false;
+      },
+      locator: {
+        patchSize: 'medium',
+        halfSample: true
+      },
+      numOfWorkers: 0,
+      frequency: 10,
+      decoder: {
+        readers: ['ean_reader']
+      },
+      locate: true
+    },
+    (err) => {
+      if (err) {
+        stopLiveScanner();
+        setStatus(
+          el.lookupStatus,
+          'Could not open camera. Make sure Safari has camera access, or tap "Take / Pick Photo of Barcode".',
+          'error'
+        );
+        return;
       }
-    }, 220);
-  } catch (err) {
-    stopLiveScanner();
-    setStatus(
-      el.lookupStatus,
-      'Could not open camera. Make sure Safari has camera access, or tap "Take / Pick Photo of Barcode".',
-      'error'
-    );
+
+      // Ensure iPhone plays inline cleanly
+      const video = target.querySelector('video');
+      if (video) {
+        video.setAttribute('playsinline', 'true');
+        video.setAttribute('muted', 'true');
+      }
+
+      Quagga.onDetected(handleQuaggaDetected);
+      Quagga.start();
+      state.isCameraRunning = true;
+    }
+  );
+}
+
+function handleQuaggaDetected(result) {
+  if (!state.isCameraRunning) return;
+  const code = String((result && result.codeResult && result.codeResult.code) || '').replace(/\D/g, '');
+  if (!isValidEan13(code)) return;
+
+  // Prefer book ISBNs (978... or 979...)
+  const isBookIsbn = code.startsWith('978') || code.startsWith('979');
+  if (!isBookIsbn) return;
+
+  // Require 2 identical reads within 2.5 seconds to eliminate false readings
+  const now = Date.now();
+  if (state.lastDetectedCode === code && now - state.lastDetectedAt < 2500) {
+    onBarcodeDecoded(code);
+  } else {
+    state.lastDetectedCode = code;
+    state.lastDetectedAt = now;
   }
 }
 
 function stopLiveScanner() {
-  if (state.scanTimer) {
-    clearInterval(state.scanTimer);
-    state.scanTimer = null;
+  if (typeof window.Quagga !== 'undefined') {
+    try { window.Quagga.offDetected(handleQuaggaDetected); } catch {}
+    try { window.Quagga.stop(); } catch {}
   }
-  if (state.mediaStream) {
-    state.mediaStream.getTracks().forEach((t) => t.stop());
-    state.mediaStream = null;
-  }
-  if (el.scannerVideo) {
-    el.scannerVideo.srcObject = null;
-  }
+  const target = el.scannerViewport || document.getElementById('scannerViewport') || document.getElementById('barcodeReader');
+  if (target) target.innerHTML = '';
   state.isCameraRunning = false;
-  state.isDetectingFrame = false;
+  state.lastDetectedCode = '';
   el.scannerActive.classList.add('hidden');
   el.scannerIdle.classList.remove('hidden');
-}
-
-function pickBestIsbnBarcode(barcodes) {
-  const candidates = barcodes
-    .map((b) => String(b.rawValue || '').replace(/[^0-9Xx]/g, '').toUpperCase())
-    .filter((v) => v.length >= 10);
-
-  if (!candidates.length) return null;
-  // Prefer standard 13-digit ISBN (978... or 979...)
-  const isbn13 = candidates.find((c) => /^97[89]\d{10}$/.test(c));
-  return isbn13 || candidates[0];
 }
 
 function onBarcodeDecoded(isbn) {
@@ -429,13 +434,25 @@ async function handleBarcodePhotoSelected(e) {
   setStatus(el.lookupStatus, 'Reading barcode from photo…', 'info');
 
   try {
-    const detector = await getBarcodeDetector();
+    const Quagga = await ensureQuaggaLoaded();
     const img = await loadImageFromFile(file);
 
-    // Try upright first, then rotated 90 degrees (for vertical back-cover barcodes)
-    let found = await detectBarcodeInImage(detector, img, false);
-    if (!found) {
-      found = await detectBarcodeInImage(detector, img, true);
+    // Try upright + rotated 90 degrees, with medium and large patch sizes
+    const attempts = [
+      { rotate: false, patchSize: 'medium' },
+      { rotate: false, patchSize: 'large' },
+      { rotate: true, patchSize: 'medium' },
+      { rotate: true, patchSize: 'large' }
+    ];
+
+    let found = null;
+    for (const cfg of attempts) {
+      const dataUrl = renderImageToDataUrl(img, 1280, cfg.rotate);
+      const code = await decodeQuaggaSingle(Quagga, dataUrl, cfg.patchSize);
+      if (code && isValidEan13(code)) {
+        found = code;
+        break;
+      }
     }
 
     if (found) {
@@ -450,6 +467,27 @@ async function handleBarcodePhotoSelected(e) {
   } catch (err) {
     setStatus(el.lookupStatus, err.message || 'Could not scan photo.', 'error');
   }
+}
+
+function decodeQuaggaSingle(Quagga, dataUrl, patchSize) {
+  return new Promise((resolve) => {
+    Quagga.decodeSingle(
+      {
+        src: dataUrl,
+        numOfWorkers: 0,
+        inputStream: { size: 1280 },
+        locator: { patchSize, halfSample: true },
+        decoder: { readers: ['ean_reader'] },
+        locate: true
+      },
+      (result) => {
+        const code = result && result.codeResult && result.codeResult.code
+          ? String(result.codeResult.code).replace(/\D/g, '')
+          : '';
+        resolve(code || null);
+      }
+    );
+  });
 }
 
 function loadImageFromFile(file) {
@@ -468,8 +506,7 @@ function loadImageFromFile(file) {
   });
 }
 
-async function detectBarcodeInImage(detector, img, rotate90) {
-  const maxDim = 1600;
+function renderImageToDataUrl(img, maxDim, rotate90) {
   let w = img.naturalWidth || img.width;
   let h = img.naturalHeight || img.height;
   if (w > maxDim || h > maxDim) {
@@ -483,7 +520,7 @@ async function detectBarcodeInImage(detector, img, rotate90) {
   }
 
   const canvas = document.createElement('canvas');
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  const ctx = canvas.getContext('2d');
 
   if (rotate90) {
     canvas.width = h;
@@ -497,8 +534,7 @@ async function detectBarcodeInImage(detector, img, rotate90) {
     ctx.drawImage(img, 0, 0, w, h);
   }
 
-  const barcodes = await detector.detect(canvas);
-  return barcodes && barcodes.length ? pickBestIsbnBarcode(barcodes) : null;
+  return canvas.toDataURL('image/jpeg', 0.92);
 }
 
 /* ============================================================================
@@ -511,7 +547,6 @@ async function lookupBook({ isbn = '', query = '' }) {
   let cleanIsbn = String(isbn || '').replace(/[^0-9Xx]/g, '').toUpperCase();
   const cleanQuery = String(query || '').trim();
 
-  // Auto-detect if the user typed an ISBN (with or without hyphens/spaces) in the search box
   if (!cleanIsbn && cleanQuery) {
     const digitsOnly = cleanQuery.replace(/[^0-9Xx]/g, '').toUpperCase();
     if (/^(97[89]\d{10}|\d{9}[\dX])$/.test(digitsOnly)) {
@@ -558,7 +593,6 @@ async function lookupBook({ isbn = '', query = '' }) {
 }
 
 async function lookupByIsbnDirect(isbn) {
-  // Query Google Books (strict + broad for HK/TW Chinese books) and Open Library in parallel
   const [gbStrict, gbBroad, olBook, olSearch] = await Promise.all([
     fetchGoogleBooksClient(`isbn:${isbn}`, 5),
     fetchGoogleBooksClient(isbn, 5),
@@ -567,7 +601,7 @@ async function lookupByIsbnDirect(isbn) {
   ]);
 
   const combined = [...gbStrict.books, ...gbBroad.books];
-  let sourceNames = [];
+  const sourceNames = [];
   if (combined.length > 0) sourceNames.push('Google Books');
 
   if (olBook) {
@@ -575,7 +609,6 @@ async function lookupByIsbnDirect(isbn) {
       combined.push(olBook);
       sourceNames.push('Open Library');
     } else {
-      // Enrich missing fields in the top match
       const top = combined[0];
       if (!top.author && olBook.author) top.author = olBook.author;
       if (!top.publisher && olBook.publisher) top.publisher = olBook.publisher;

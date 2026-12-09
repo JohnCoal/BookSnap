@@ -1,9 +1,9 @@
-const CACHE_NAME = 'booksnap-shell-v3';
+const CACHE_NAME = 'booksnap-shell-v4';
 const APP_SHELL = [
   './',
   './index.html',
-  './styles.css',
-  './app.js',
+  './styles.css?v=4',
+  './app.js?v=4',
   './manifest.json',
   './icons/icon-192.png',
   './icons/icon-512.png',

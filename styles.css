@@ -312,11 +312,21 @@ html, body {
   aspect-ratio: 4 / 3;
 }
 
-#scannerVideo {
+.scanner-viewport {
+  position: relative;
+  width: 100%;
+  height: 100%;
+}
+
+.scanner-viewport video {
   width: 100%;
   height: 100%;
   object-fit: cover;
   display: block;
+}
+
+.scanner-viewport canvas.drawingBuffer {
+  display: none;
 }
 
 .scanner-reticle {

@@ -15,7 +15,7 @@
   <link rel="apple-touch-icon" sizes="180x180" href="./icons/apple-touch-icon.png" />
   <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png" />
 
-  <link rel="stylesheet" href="./styles.css" />
+  <link rel="stylesheet" href="./styles.css?v=4" />
 </head>
 <body>
   <div class="app-shell">
@@ -93,7 +93,7 @@
           <!-- Live Camera Scanner Viewport -->
           <div id="scannerActive" class="scanner-active hidden">
             <div class="scanner-frame">
-              <video id="scannerVideo" autoplay playsinline muted></video>
+              <div id="scannerViewport" class="scanner-viewport"></div>
               <div class="scanner-reticle" aria-hidden="true">
                 <div class="scanner-laser"></div>
               </div>
@@ -348,9 +348,8 @@
   <!-- Toast Notification -->
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
-  <!-- ZBar WebAssembly 1D/EAN-13 BarcodeDetector polyfill (works reliably on iPhone Safari) -->
-  <script src="https://cdn.jsdelivr.net/npm/@undecaf/zbar-wasm@0.9.15/dist/index.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/@undecaf/barcode-detector-polyfill@0.9.24/dist/index.js"></script>
-  <script src="./app.js"></script>
+  <!-- Pure-JS 1D EAN-13 book barcode scanner (zero WASM, reliable on iPhone Safari) -->
+  <script src="https://cdn.jsdelivr.net/npm/@ericblade/quagga2@1.14.0/dist/quagga.min.js"></script>
+  <script src="./app.js?v=4"></script>
 </body>
 </html>
