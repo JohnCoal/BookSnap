@@ -1,0 +1,352 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>BookSnap</title>
+
+  <!-- iOS PWA Meta Tags -->
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="BookSnap" />
+  <meta name="theme-color" content="#FAF8F5" />
+
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="apple-touch-icon" sizes="180x180" href="./icons/apple-touch-icon.png" />
+  <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png" />
+
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="top-bar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
+            <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
+          </svg>
+        </span>
+        <div>
+          <h1 class="brand-title">BookSnap</h1>
+          <p class="brand-subtitle" id="headerSubtitle">Scan barcode or search · Save to Google Sheets</p>
+        </div>
+      </div>
+      <button type="button" id="refreshBtn" class="icon-btn" aria-label="Sync book list" title="Sync from Google Sheet">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+          <path d="M3 3v5h5" />
+          <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
+          <path d="M16 16h5v5" />
+        </svg>
+      </button>
+    </header>
+
+    <!-- Setup Required Banner -->
+    <div id="setupBanner" class="setup-banner hidden">
+      <div>
+        <strong>Connect your Google Sheet</strong>
+        <p>Add your Apps Script URL and passcode in Settings to save &amp; sync books.</p>
+      </div>
+      <button type="button" class="btn-small" id="goToSettingsBtn">Setup</button>
+    </div>
+
+    <!-- Main Views -->
+    <main class="main-content">
+      <!-- TAB 1: SCAN & ADD -->
+      <section id="view-snap" class="view active" aria-label="Scan and Add Book">
+        <!-- Barcode Scanner Card -->
+        <div class="card capture-card">
+          <input type="file" id="barcodePhotoInput" accept="image/*" capture="environment" class="sr-only" />
+          <div id="photoScanReader" class="sr-only" aria-hidden="true"></div>
+
+          <div id="scannerIdle" class="capture-empty">
+            <div class="capture-illustration" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M3 7V5a2 2 0 0 1 2-2h2" />
+                <path d="M17 3h2a2 2 0 0 1 2 2v2" />
+                <path d="M21 17v2a2 2 0 0 1-2 2h-2" />
+                <path d="M7 21H5a2 2 0 0 1-2-2v-2" />
+                <path d="M7 8v8" />
+                <path d="M10 8v8" />
+                <path d="M14 8v8" />
+                <path d="M17 8v8" />
+              </svg>
+            </div>
+            <h2>Scan Book ISBN Barcode</h2>
+            <p>Point at the barcode on the back cover — instant lookup for Chinese &amp; English books, no API key needed.</p>
+            <div class="capture-actions">
+              <button type="button" id="startScanBtn" class="btn btn-primary btn-lg">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z" />
+                  <circle cx="12" cy="13" r="3" />
+                </svg>
+                Scan Barcode with Camera
+              </button>
+              <button type="button" id="scanPhotoBtn" class="btn btn-secondary">
+                Take / Pick Photo of Barcode
+              </button>
+            </div>
+          </div>
+
+          <!-- Live Camera Scanner Viewport -->
+          <div id="scannerActive" class="scanner-active hidden">
+            <div class="scanner-frame">
+              <div id="barcodeReader"></div>
+            </div>
+            <p class="scanner-hint">Hold steady over the back-cover ISBN barcode (978…)</p>
+            <button type="button" id="stopScanBtn" class="btn btn-ghost btn-block">Stop Camera</button>
+          </div>
+        </div>
+
+        <!-- Quick Title / Author / ISBN Lookup Card -->
+        <form id="lookupForm" class="card lookup-card" autocomplete="off">
+          <label for="lookupInput" class="lookup-label">Or search by Title, Author, or ISBN</label>
+          <div class="lookup-row">
+            <input type="search" id="lookupInput" placeholder="e.g. 原子習慣, Sapiens, or 978…" />
+            <button type="submit" id="lookupBtn" class="btn btn-secondary lookup-btn">Find</button>
+          </div>
+        </form>
+
+        <!-- Lookup Status / Duplicate Warning -->
+        <div id="lookupStatus" class="status-pill hidden"></div>
+        <div id="duplicateWarning" class="warning-banner hidden"></div>
+
+        <!-- Matching Editions (tap to fill) -->
+        <div id="alternativesBox" class="alternatives-box hidden">
+          <p class="section-mini-label">Matching books (tap to fill form):</p>
+          <div id="alternativesList" class="alternatives-list"></div>
+        </div>
+
+        <!-- Book Details Form -->
+        <form id="bookForm" class="card form-card" autocomplete="off">
+          <div class="form-header">
+            <h3>Book Details</h3>
+            <button type="button" id="clearFormBtn" class="text-link">Clear</button>
+          </div>
+
+          <div class="field">
+            <label for="titleInput">Title <span class="req">*</span></label>
+            <input type="text" id="titleInput" placeholder="e.g. 思考，快與慢 / Thinking, Fast and Slow" required />
+          </div>
+
+          <div class="field">
+            <label for="authorInput">Author</label>
+            <input type="text" id="authorInput" placeholder="Author name" />
+          </div>
+
+          <div class="field-row">
+            <div class="field">
+              <label for="publisherInput">Publisher</label>
+              <input type="text" id="publisherInput" placeholder="Publisher" />
+            </div>
+            <div class="field field-year">
+              <label for="yearInput">Year</label>
+              <input type="text" id="yearInput" inputmode="numeric" maxlength="4" placeholder="2024" />
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="isbnInput">ISBN</label>
+            <input type="text" id="isbnInput" inputmode="numeric" placeholder="978..." />
+          </div>
+
+          <div class="field field-highlight">
+            <label for="whyInput">Why I'm Interested</label>
+            <textarea id="whyInput" rows="3" placeholder="Recommended by a friend, spotted in bookstore, great chapter on…"></textarea>
+          </div>
+
+          <button type="submit" id="saveBookBtn" class="btn btn-primary btn-block">
+            Save to My Book List
+          </button>
+        </form>
+      </section>
+
+      <!-- TAB 2: MY BOOKS -->
+      <section id="view-books" class="view" aria-label="My Books">
+        <div class="search-bar-wrap">
+          <div class="search-input-box">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="8" />
+              <path d="m21 21-4.3-4.3" />
+            </svg>
+            <input type="search" id="searchInput" placeholder="Search title, author, publisher, notes…" />
+            <button type="button" id="clearSearchBtn" class="search-clear hidden" aria-label="Clear search">&times;</button>
+          </div>
+          <div class="list-meta">
+            <span id="bookCountLabel">0 books</span>
+            <span id="syncMetaLabel"></span>
+          </div>
+        </div>
+
+        <div id="booksLoading" class="empty-state hidden">
+          <div class="scan-spinner dark"></div>
+          <p>Loading your books…</p>
+        </div>
+
+        <div id="booksEmpty" class="empty-state hidden">
+          <div class="empty-icon" aria-hidden="true">📚</div>
+          <h3>No books yet</h3>
+          <p>Scan a barcode or search for your first book in the Scan tab.</p>
+        </div>
+
+        <div id="booksList" class="books-list"></div>
+      </section>
+
+      <!-- TAB 3: SETTINGS -->
+      <section id="view-settings" class="view" aria-label="Settings">
+        <form id="settingsForm" class="card form-card">
+          <h3>Google Sheet Connection</h3>
+          <p class="helper-text">
+            No AI API keys needed! Just paste your Google Apps Script Web App URL and the personal passcode you set in Apps Script Project Settings.
+          </p>
+
+          <div class="field">
+            <label for="apiUrlInput">Apps Script Web App URL <span class="req">*</span></label>
+            <input type="url" id="apiUrlInput" placeholder="https://script.google.com/macros/s/.../exec" required />
+          </div>
+
+          <div class="field">
+            <label for="passcodeInput">Personal Passcode <span class="req">*</span></label>
+            <input type="password" id="passcodeInput" placeholder="Your APP_PASSCODE" required />
+          </div>
+
+          <div class="field">
+            <label for="sheetUrlInput">Google Sheet URL (Optional quick link)</label>
+            <input type="url" id="sheetUrlInput" placeholder="https://docs.google.com/spreadsheets/d/..." />
+          </div>
+
+          <div class="btn-row">
+            <button type="submit" id="saveSettingsBtn" class="btn btn-primary btn-block">Save &amp; Test Connection</button>
+          </div>
+          <div id="connectionResult" class="status-pill hidden"></div>
+        </form>
+
+        <div class="card info-card">
+          <h3>Quick Actions</h3>
+          <div class="quick-links">
+            <a id="openSheetLink" href="https://docs.google.com/spreadsheets/d/1GvhRC5Cxfe7MscKpl5l0J-fsEvzkgAHsu2h6Sjk7MTE/edit" target="_blank" rel="noopener noreferrer" class="btn btn-secondary btn-block">
+              Open My Google Sheet
+            </a>
+            <button type="button" id="clearCacheBtn" class="btn btn-ghost btn-block">
+              Clear Local Cache
+            </button>
+          </div>
+        </div>
+
+        <div class="card info-card">
+          <h3>Install on iPhone Home Screen</h3>
+          <ol class="install-steps">
+            <li>Open this page in <strong>Safari</strong> on your iPhone.</li>
+            <li>Tap the <strong>Share</strong> icon at the bottom of Safari.</li>
+            <li>Scroll down and tap <strong>Add to Home Screen</strong>.</li>
+            <li>Open <strong>BookSnap</strong> from your Home Screen like a native app.</li>
+          </ol>
+        </div>
+      </section>
+    </main>
+
+    <!-- Bottom Tab Navigation -->
+    <nav class="tab-bar" aria-label="Main Navigation">
+      <button type="button" class="tab-btn active" data-tab="snap">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M3 7V5a2 2 0 0 1 2-2h2" />
+          <path d="M17 3h2a2 2 0 0 1 2 2v2" />
+          <path d="M21 17v2a2 2 0 0 1-2 2h-2" />
+          <path d="M7 21H5a2 2 0 0 1-2-2v-2" />
+          <path d="M8 9v6" />
+          <path d="M12 9v6" />
+          <path d="M16 9v6" />
+        </svg>
+        <span>Scan</span>
+      </button>
+
+      <button type="button" class="tab-btn" data-tab="books">
+        <span class="tab-icon-wrap">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
+            <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
+          </svg>
+          <span id="navBadge" class="nav-badge hidden">0</span>
+        </span>
+        <span>My Books</span>
+      </button>
+
+      <button type="button" class="tab-btn" data-tab="settings">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="3" />
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+        </svg>
+        <span>Settings</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- Edit / Detail Bottom Sheet Modal -->
+  <div id="editModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+    <div class="modal-sheet">
+      <div class="modal-handle" aria-hidden="true"></div>
+      <div class="modal-header">
+        <div>
+          <h2 id="modalTitle">Edit Book</h2>
+          <p id="modalDate" class="modal-date"></p>
+        </div>
+        <button type="button" id="closeModalBtn" class="icon-btn" aria-label="Close">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M18 6 6 18" />
+            <path d="m6 6 12 12" />
+          </svg>
+        </button>
+      </div>
+
+      <form id="editForm" class="modal-body" autocomplete="off">
+        <input type="hidden" id="editIdInput" />
+
+        <div class="field">
+          <label for="editTitleInput">Title <span class="req">*</span></label>
+          <input type="text" id="editTitleInput" required />
+        </div>
+
+        <div class="field">
+          <label for="editAuthorInput">Author</label>
+          <input type="text" id="editAuthorInput" />
+        </div>
+
+        <div class="field-row">
+          <div class="field">
+            <label for="editPublisherInput">Publisher</label>
+            <input type="text" id="editPublisherInput" />
+          </div>
+          <div class="field field-year">
+            <label for="editYearInput">Year</label>
+            <input type="text" id="editYearInput" inputmode="numeric" maxlength="4" />
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="editIsbnInput">ISBN</label>
+          <input type="text" id="editIsbnInput" inputmode="numeric" />
+        </div>
+
+        <div class="field field-highlight">
+          <label for="editWhyInput">Why I'm Interested</label>
+          <textarea id="editWhyInput" rows="4" placeholder="Add your personal notes…"></textarea>
+        </div>
+
+        <div class="modal-actions">
+          <button type="submit" id="updateBookBtn" class="btn btn-primary btn-block">Save Changes</button>
+          <button type="button" id="deleteBookBtn" class="btn btn-danger-ghost btn-block">Delete Book</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <!-- iOS Safari-compatible ISBN barcode decoder -->
+  <script src="https://cdn.jsdelivr.net/npm/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>

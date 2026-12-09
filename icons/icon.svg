@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#C85D37" />
+      <stop offset="100%" stop-color="#9A3E1F" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" fill="url(#bg)" />
+  <!-- Stylized open/standing book with camera viewfinder corners -->
+  <g fill="none" stroke="#FAF8F5" stroke-width="22" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Viewfinder corners -->
+    <path d="M92 152 V108 Q92 92 108 92 H152" opacity="0.55" />
+    <path d="M360 92 H404 Q420 92 420 108 V152" opacity="0.55" />
+    <path d="M92 360 V404 Q92 420 108 420 H152" opacity="0.55" />
+    <path d="M360 420 H404 Q420 420 420 404 V360" opacity="0.55" />
+    <!-- Book icon -->
+    <path d="M168 358 A28 28 0 0 1 196 330 H348" />
+    <path d="M196 154 H348 V386 H196 A28 28 0 0 1 168 358 V182 A28 28 0 0 1 196 154 Z" fill="rgba(250,248,245,0.12)" />
+    <!-- Bookmark ribbon / lens sparkle -->
+    <path d="M238 154 V238 L266 218 L294 238 V154" fill="#FAF8F5" stroke="none" />
+  </g>
+</svg>
