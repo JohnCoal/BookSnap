@@ -17,6 +17,8 @@ const QUAGGA_CDNS = [
 
 const state = {
   books: [],
+  currentCover: null, // { base64, mimeType, previewUrl }
+  isAnalyzingCover: false,
   isCameraRunning: false,
   lastDetectedCode: '',
   lastDetectedAt: 0,
@@ -44,7 +46,10 @@ document.addEventListener('DOMContentLoaded', () => {
 function bindElements() {
   const ids = [
     'headerSubtitle', 'refreshBtn', 'setupBanner', 'goToSettingsBtn',
-    'barcodePhotoInput', 'scannerIdle', 'scannerActive', 'scannerViewport',
+    'coverCameraInput', 'coverGalleryInput', 'barcodePhotoInput',
+    'scannerIdle', 'coverPreviewWrap', 'coverPreview', 'coverScanOverlay',
+    'scannerActive', 'scannerViewport',
+    'snapCoverBtn', 'pickCoverBtn', 'retakeCoverBtn', 'rescanCoverBtn',
     'startScanBtn', 'scanPhotoBtn', 'stopScanBtn',
     'lookupForm', 'lookupInput', 'lookupBtn',
     'lookupStatus', 'duplicateWarning', 'alternativesBox', 'alternativesList',
@@ -78,6 +83,27 @@ function bindEvents() {
 
   el.goToSettingsBtn.addEventListener('click', () => switchTab('settings'));
   el.refreshBtn.addEventListener('click', () => fetchBooks({ silent: false }));
+
+  // Cover photo capture buttons
+  el.snapCoverBtn.addEventListener('click', () => {
+    if (!ensureConfiguredOrWarn()) return;
+    el.coverCameraInput.click();
+  });
+  el.pickCoverBtn.addEventListener('click', () => {
+    if (!ensureConfiguredOrWarn()) return;
+    el.coverGalleryInput.click();
+  });
+  el.coverCameraInput.addEventListener('change', handleCoverPhotoSelected);
+  el.coverGalleryInput.addEventListener('change', handleCoverPhotoSelected);
+  el.retakeCoverBtn.addEventListener('click', () => {
+    resetCoverPreview();
+    el.coverCameraInput.click();
+  });
+  el.rescanCoverBtn.addEventListener('click', () => {
+    if (state.currentCover && !state.isAnalyzingCover) {
+      analyzeCurrentCover();
+    }
+  });
 
   // Barcode scanner buttons
   el.startScanBtn.addEventListener('click', startLiveScanner);
@@ -213,9 +239,17 @@ async function handleSaveSettings(e) {
   setStatus(el.connectionResult, 'Connecting to Google Apps Script…', 'info');
 
   try {
-    await callApi('ping');
+    const res = await callApi('ping');
     el.setupBanner.classList.add('hidden');
-    setStatus(el.connectionResult, 'Connected! Your Google Sheet is ready — no API keys needed.', 'success');
+    if (res.hasVisionAi) {
+      setStatus(el.connectionResult, 'Connected! Google Sheet & OpenRouter Cover AI are ready.', 'success');
+    } else {
+      setStatus(
+        el.connectionResult,
+        'Connected to Google Sheet! (Add OPENROUTER_API_KEY in Apps Script Script Properties to enable cover photo AI.)',
+        'success'
+      );
+    }
     fetchBooks({ silent: true });
   } catch (err) {
     setStatus(el.connectionResult, err.message || 'Connection failed. Check URL and passcode.', 'error');
@@ -260,6 +294,214 @@ async function callApi(action, extraPayload = {}) {
     throw new Error(data.error || 'Request failed.');
   }
   return data;
+}
+
+/* ============================================================================
+ * Book Cover Photo Capture & OpenRouter Vision Recognition
+ * ==========================================================================*/
+
+async function handleCoverPhotoSelected(e) {
+  const file = e.target.files && e.target.files[0];
+  e.target.value = '';
+  if (!file) return;
+
+  try {
+    stopLiveScanner();
+    const compressed = await compressCoverImage(file, 1024, 0.80);
+    state.currentCover = compressed;
+
+    el.coverPreview.src = compressed.previewUrl;
+    el.scannerIdle.classList.add('hidden');
+    el.scannerActive.classList.add('hidden');
+    el.coverPreviewWrap.classList.remove('hidden');
+
+    await analyzeCurrentCover();
+  } catch (err) {
+    showToast(err.message || 'Could not read selected image');
+  }
+}
+
+function compressCoverImage(file, maxDimension, quality) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Failed to read selected photo.'));
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => reject(new Error('Unsupported image format.'));
+      img.onload = () => {
+        let { width, height } = img;
+        if (width > maxDimension || height > maxDimension) {
+          if (width >= height) {
+            height = Math.round((height * maxDimension) / width);
+            width = maxDimension;
+          } else {
+            width = Math.round((width * maxDimension) / height);
+            height = maxDimension;
+          }
+        }
+
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0, width, height);
+
+        const dataUrl = canvas.toDataURL('image/jpeg', quality);
+        const base64 = dataUrl.split(',')[1];
+        resolve({
+          base64,
+          mimeType: 'image/jpeg',
+          previewUrl: dataUrl
+        });
+      };
+      img.src = reader.result;
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+async function analyzeCurrentCover() {
+  if (!state.currentCover || !ensureConfiguredOrWarn() || state.isAnalyzingCover) return;
+
+  state.isAnalyzingCover = true;
+  el.coverScanOverlay.classList.remove('hidden');
+  el.lookupStatus.classList.add('hidden');
+  el.alternativesBox.classList.add('hidden');
+  el.duplicateWarning.classList.add('hidden');
+
+  try {
+    const res = await callApi('identify', {
+      imageBase64: state.currentCover.base64,
+      mimeType: state.currentCover.mimeType
+    });
+
+    const aiBook = { ...(res.book || {}) };
+    fillSnapForm(aiBook);
+
+    // Enrich missing ISBN / publisher / year from Google Books + Open Library directly from browser
+    let enriched = false;
+    let catalogMatches = [];
+    if (aiBook.title || res.searchQuery) {
+      try {
+        const enrichment = await enrichCoverBookClient(aiBook, res.searchQuery);
+        enriched = enrichment.enriched;
+        catalogMatches = enrichment.matches;
+        if (enriched) {
+          fillSnapForm(aiBook);
+        }
+      } catch {
+        // Non-fatal: keep AI cover reading even if catalog lookup fails
+      }
+    }
+
+    const statusMsg = enriched
+      ? 'Cover read via OpenRouter AI + catalog ISBN/year'
+      : 'Cover read via OpenRouter AI — review and add your note below';
+    setStatus(el.lookupStatus, statusMsg, 'success');
+
+    if (catalogMatches.length > 0) {
+      renderAlternatives(deduplicateBooks([aiBook, ...catalogMatches]).slice(0, 5));
+    }
+
+    checkDuplicateInForm();
+    if (aiBook.title) {
+      setTimeout(() => el.whyInput.focus(), 180);
+    }
+  } catch (err) {
+    const msg = err && err.message ? err.message : 'Could not identify the cover.';
+    if (msg.indexOf('Unknown action: identify') !== -1) {
+      setStatus(
+        el.lookupStatus,
+        'Please paste the updated Code.gs into Apps Script and deploy a New version (Manage deployments -> Edit -> New version -> Deploy).',
+        'error'
+      );
+    } else {
+      setStatus(el.lookupStatus, `${msg} You can still edit or type the details below.`, 'error');
+    }
+  } finally {
+    state.isAnalyzingCover = false;
+    el.coverScanOverlay.classList.add('hidden');
+  }
+}
+
+async function enrichCoverBookClient(aiBook, searchQuery) {
+  let candidates = [];
+
+  if (aiBook.isbn) {
+    const isbnRes = await lookupByIsbnDirect(aiBook.isbn);
+    if (isbnRes && isbnRes.found) {
+      candidates = isbnRes.alternatives && isbnRes.alternatives.length
+        ? isbnRes.alternatives
+        : [isbnRes.book];
+    }
+  } else {
+    const q = (searchQuery || `${aiBook.title || ''} ${aiBook.author || ''}`).trim();
+    if (q) {
+      const gbRes = await fetchGoogleBooksClient(q, 5);
+      candidates = gbRes.books || [];
+    }
+  }
+
+  if (!candidates.length) {
+    return { enriched: false, matches: [] };
+  }
+
+  const aiTitleNorm = normalizeText(aiBook.title);
+  const aiIsChinese = /[\u4e00-\u9fff]/.test(aiBook.title || '');
+
+  // Filter & score only genuinely related catalog hits so unrelated books never overwrite AI fields
+  const scored = candidates
+    .map((cand) => {
+      const candTitleNorm = normalizeText(cand.title);
+      let score = 0;
+
+      if (aiBook.isbn && cand.isbn && aiBook.isbn === cand.isbn) {
+        score += 100;
+      } else if (aiTitleNorm && candTitleNorm) {
+        const prefixLen = Math.min(aiIsChinese ? 4 : 8, aiTitleNorm.length, candTitleNorm.length);
+        const aiPrefix = aiTitleNorm.slice(0, prefixLen);
+        const candPrefix = candTitleNorm.slice(0, prefixLen);
+        if (candTitleNorm === aiTitleNorm) score += 60;
+        else if (candTitleNorm.includes(aiPrefix) || aiTitleNorm.includes(candPrefix)) score += 35;
+      }
+
+      if (score === 0) return null;
+
+      const candIsChinese = /[\u4e00-\u9fff]/.test(cand.title || '');
+      if (aiIsChinese === candIsChinese) score += 20;
+      if (cand.isbn) score += 10;
+      if (cand.year) score += 5;
+      if (cand.publisher) score += 5;
+
+      return { cand, score };
+    })
+    .filter(Boolean)
+    .sort((a, b) => b.score - a.score);
+
+  if (!scored.length) {
+    return { enriched: false, matches: [] };
+  }
+
+  const best = scored[0].cand;
+  let enriched = false;
+  // Never overwrite cover-exact title; only fill missing metadata
+  if (!aiBook.author && best.author) { aiBook.author = best.author; enriched = true; }
+  if (!aiBook.publisher && best.publisher) { aiBook.publisher = best.publisher; enriched = true; }
+  if (!aiBook.year && best.year) { aiBook.year = best.year; enriched = true; }
+  if (!aiBook.isbn && best.isbn) { aiBook.isbn = best.isbn; enriched = true; }
+
+  return {
+    enriched,
+    matches: scored.map((s) => s.cand)
+  };
+}
+
+function resetCoverPreview() {
+  state.currentCover = null;
+  el.coverPreview.removeAttribute('src');
+  el.coverScanOverlay.classList.add('hidden');
+  el.coverPreviewWrap.classList.add('hidden');
+  el.scannerIdle.classList.remove('hidden');
 }
 
 /* ============================================================================
@@ -331,6 +573,7 @@ async function startLiveScanner() {
   }
 
   target.innerHTML = '';
+  el.coverPreviewWrap.classList.add('hidden');
   el.scannerIdle.classList.add('hidden');
   el.scannerActive.classList.remove('hidden');
   state.lastDetectedCode = '';
@@ -841,6 +1084,7 @@ function checkDuplicateInForm() {
 
 function resetSnapView() {
   stopLiveScanner();
+  resetCoverPreview();
   el.lookupInput.value = '';
   el.bookForm.reset();
   el.lookupStatus.classList.add('hidden');

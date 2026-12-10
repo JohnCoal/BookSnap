@@ -15,7 +15,7 @@
   <link rel="apple-touch-icon" sizes="180x180" href="./icons/apple-touch-icon.png" />
   <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png" />
 
-  <link rel="stylesheet" href="./styles.css?v=4" />
+  <link rel="stylesheet" href="./styles.css?v=5" />
 </head>
 <body>
   <div class="app-shell">
@@ -30,7 +30,7 @@
         </span>
         <div>
           <h1 class="brand-title">BookSnap</h1>
-          <p class="brand-subtitle" id="headerSubtitle">Scan barcode or search · Save to Google Sheets</p>
+          <p class="brand-subtitle" id="headerSubtitle">Snap cover or barcode · Save to Google Sheets</p>
         </div>
       </div>
       <button type="button" id="refreshBtn" class="icon-btn" aria-label="Sync book list" title="Sync from Google Sheet">
@@ -56,41 +56,57 @@
     <main class="main-content">
       <!-- TAB 1: SCAN & ADD -->
       <section id="view-snap" class="view active" aria-label="Scan and Add Book">
-        <!-- Barcode Scanner Card -->
+        <!-- Cover Photo & Barcode Capture Card -->
         <div class="card capture-card">
+          <input type="file" id="coverCameraInput" accept="image/*" capture="environment" class="sr-only" />
+          <input type="file" id="coverGalleryInput" accept="image/*" class="sr-only" />
           <input type="file" id="barcodePhotoInput" accept="image/*" capture="environment" class="sr-only" />
-          <div id="photoScanReader" class="sr-only" aria-hidden="true"></div>
 
           <div id="scannerIdle" class="capture-empty">
             <div class="capture-illustration" aria-hidden="true">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M3 7V5a2 2 0 0 1 2-2h2" />
-                <path d="M17 3h2a2 2 0 0 1 2 2v2" />
-                <path d="M21 17v2a2 2 0 0 1-2 2h-2" />
-                <path d="M7 21H5a2 2 0 0 1-2-2v-2" />
-                <path d="M7 8v8" />
-                <path d="M10 8v8" />
-                <path d="M14 8v8" />
-                <path d="M17 8v8" />
+                <path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z" />
+                <circle cx="12" cy="13" r="3.5" />
               </svg>
             </div>
-            <h2>Scan Book ISBN Barcode</h2>
-            <p>Point at the barcode on the back cover — instant lookup for Chinese &amp; English books, no API key needed.</p>
+            <h2>Snap a Book Cover</h2>
+            <p>Take a photo of any Chinese or English cover (or scan the back-cover ISBN barcode).</p>
             <div class="capture-actions">
-              <button type="button" id="startScanBtn" class="btn btn-primary btn-lg">
+              <button type="button" id="snapCoverBtn" class="btn btn-primary btn-lg">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                   <path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z" />
                   <circle cx="12" cy="13" r="3" />
                 </svg>
-                Scan Barcode with Camera
+                Snap Book Cover Photo
               </button>
-              <button type="button" id="scanPhotoBtn" class="btn btn-secondary">
-                Take / Pick Photo of Barcode
-              </button>
+              <div class="capture-subactions">
+                <button type="button" id="pickCoverBtn" class="btn btn-secondary">
+                  Choose Cover Photo
+                </button>
+                <button type="button" id="startScanBtn" class="btn btn-secondary">
+                  Scan ISBN Barcode
+                </button>
+              </div>
             </div>
           </div>
 
-          <!-- Live Camera Scanner Viewport -->
+          <!-- Cover Photo Preview & AI Analysis State -->
+          <div id="coverPreviewWrap" class="capture-preview-wrap hidden">
+            <div class="preview-frame">
+              <img id="coverPreview" alt="Book cover preview" />
+              <div id="coverScanOverlay" class="scan-overlay hidden">
+                <div class="scan-spinner"></div>
+                <p>Reading book cover…</p>
+                <span>Identifying title, author &amp; publisher</span>
+              </div>
+            </div>
+            <div class="preview-toolbar">
+              <button type="button" id="retakeCoverBtn" class="btn btn-ghost">Retake Photo</button>
+              <button type="button" id="rescanCoverBtn" class="btn btn-ghost">Re-analyze</button>
+            </div>
+          </div>
+
+          <!-- Live Camera Barcode Scanner Viewport -->
           <div id="scannerActive" class="scanner-active hidden">
             <div class="scanner-frame">
               <div id="scannerViewport" class="scanner-viewport"></div>
@@ -99,7 +115,10 @@
               </div>
             </div>
             <p class="scanner-hint">Hold 15–20 cm away so iPhone focuses sharply on the 978… barcode</p>
-            <button type="button" id="stopScanBtn" class="btn btn-ghost btn-block">Stop Camera</button>
+            <div class="capture-subactions">
+              <button type="button" id="scanPhotoBtn" class="btn btn-secondary">Photo of Barcode</button>
+              <button type="button" id="stopScanBtn" class="btn btn-ghost">Stop Camera</button>
+            </div>
           </div>
         </div>
 
@@ -202,7 +221,7 @@
         <form id="settingsForm" class="card form-card">
           <h3>Google Sheet Connection</h3>
           <p class="helper-text">
-            No AI API keys needed! Just paste your Google Apps Script Web App URL and the personal passcode you set in Apps Script Project Settings.
+            Paste your Google Apps Script Web App URL and the personal passcode you set in Apps Script Project Settings. Your <code>APP_PASSCODE</code> and <code>OPENROUTER_API_KEY</code> stay safely inside Apps Script.
           </p>
 
           <div class="field">
@@ -350,6 +369,6 @@
 
   <!-- Pure-JS 1D EAN-13 book barcode scanner (zero WASM, reliable on iPhone Safari) -->
   <script src="https://cdn.jsdelivr.net/npm/@ericblade/quagga2@1.14.0/dist/quagga.min.js"></script>
-  <script src="./app.js?v=4"></script>
+  <script src="./app.js?v=5"></script>
 </body>
 </html>

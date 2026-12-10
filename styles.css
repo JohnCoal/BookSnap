@@ -227,6 +227,17 @@ html, body {
   gap: 10px;
 }
 
+.capture-subactions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.capture-subactions .btn {
+  font-size: 14px;
+  padding: 10px 10px;
+}
+
 .capture-preview-wrap {
   display: flex;
   flex-direction: column;
@@ -295,6 +306,10 @@ html, body {
   display: flex;
   justify-content: space-between;
   gap: 10px;
+}
+
+.preview-toolbar .btn {
+  flex: 1;
 }
 
 /* Live Barcode Scanner */
